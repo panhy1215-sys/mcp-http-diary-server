@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.env
+*.log
+.env.txt
+src/index.ts.backup-before-sdk

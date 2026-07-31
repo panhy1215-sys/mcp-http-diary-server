@@ -1,0 +1,33 @@
+{
+  "name": "mcp-http-diary-server",
+  "version": "1.0.0",
+  "description": "MCP Streamable HTTP Server - 双人日志本 (Supabase)",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "prepare": "npm run build",
+    "db:setup": "node scripts/setup-db.mjs",
+    "db:check": "node scripts/check-schema.mjs",
+    "test:supabase": "node test-supabase.js",
+    "test:mcp": "node test-mcp.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@supabase/supabase-js": "^2.45.0",
+    "cors": "^2.8.5",
+    "dotenv": "^17.4.2",
+    "express": "^4.21.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.14.0",
+    "pg": "^8.22.0",
+    "tsx": "^4.16.0",
+    "typescript": "^5.5.0"
+  }
+}
