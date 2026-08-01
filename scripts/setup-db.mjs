@@ -4,17 +4,19 @@
  * 需要 .env 中配置 DATABASE_URL（Supabase Dashboard → Settings → Database → Connection string）
  */
 import "dotenv/config";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATABASE_URL = process.env.DATABASE_URL;
 
-const MIGRATION_SQL = readFileSync(
-  join(__dirname, "../supabase/migrations/001_add_content_column.sql"),
-  "utf8"
-);
+const MIGRATIONS_DIR = join(__dirname, "../supabase/migrations");
+
+// 按文件名顺序应用目录内所有 .sql 迁移
+const migrationFiles = readdirSync(MIGRATIONS_DIR)
+  .filter((f) => f.endsWith(".sql"))
+  .sort();
 
 async function main() {
   if (!DATABASE_URL) {
@@ -22,11 +24,11 @@ async function main() {
     console.error("");
     console.error("请在 Supabase Dashboard → Settings → Database → Connection string 获取 URI，");
     console.error("写入 .env 后重新运行: npm run db:setup");
-    console.error("");
-    console.error("或手动在 SQL Editor 执行以下 SQL:");
-    console.error("---");
-    console.error(MIGRATION_SQL);
-    console.error("---");
+    process.exit(1);
+  }
+
+  if (migrationFiles.length === 0) {
+    console.error("⚠️  未找到任何迁移文件:", MIGRATIONS_DIR);
     process.exit(1);
   }
 
@@ -35,9 +37,13 @@ async function main() {
 
   try {
     await client.connect();
-    console.log("✅ 已连接数据库，正在应用迁移...");
-    await client.query(MIGRATION_SQL);
-    console.log("✅ 迁移完成：content 列已添加，PostgREST schema cache 已刷新");
+    console.log("✅ 已连接数据库，正在按顺序应用迁移...");
+    for (const file of migrationFiles) {
+      const sql = readFileSync(join(MIGRATIONS_DIR, file), "utf8");
+      await client.query(sql);
+      console.log("  ✅ 已应用:", file);
+    }
+    console.log("✅ 全部迁移完成，PostgREST schema cache 已刷新");
   } catch (err) {
     console.error("❌ 迁移失败:", err.message);
     process.exit(1);

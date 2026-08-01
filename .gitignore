@@ -4,3 +4,4 @@ dist/
 *.log
 .env.txt
 src/index.ts.backup-before-sdk
+.workbuddy/

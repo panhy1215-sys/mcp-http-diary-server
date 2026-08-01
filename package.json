@@ -12,7 +12,8 @@
     "db:setup": "node scripts/setup-db.mjs",
     "db:check": "node scripts/check-schema.mjs",
     "test:supabase": "node test-supabase.js",
-    "test:mcp": "node test-mcp.js"
+    "test:mcp": "node test-mcp.js",
+    "test:tools": "node scripts/test_new_tools.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

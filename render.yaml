@@ -1,0 +1,26 @@
+# Render 部署配置（Blueprint / Infrastructure as Code）
+# 用法：Render Dashboard → New → Blueprint → 连接本仓库 → Apply
+# 采用标准 Node Web Service（buildpack），不使用 Docker。
+services:
+  - type: web
+    name: mcp-http-diary-server
+    runtime: node
+    plan: free                        # 免费版有冷启动（约 30–50s）；可调为 starter 消除
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      # —— 以下两项为密钥：sync:false 表示在 Render 后台手动填写，不写入本仓库 ——
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      # —— 以下为普通配置 ——
+      - key: HOST
+        value: "0.0.0.0"
+      # PORT 由 Render 在运行时自动注入（app 已读取 process.env.PORT），无需声明
+      - key: USER_ID
+        value: "test_couple"          # 可选；所有记忆归属此用户，默认值即此
+      # 如需限制 CORS 来源（默认允许所有），取消注释并改为你的前端域名：
+      # - key: CORS_ORIGIN
+      #   value: "https://your-frontend.example.com"
