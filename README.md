@@ -1,9 +1,10 @@
-# 💞 虚拟恋人 AI 长期记忆 MCP Server
+# 🧠 AI 长期记忆系统 —— 自动化维护实施方案
 
-基于 **MCP Streamable HTTP** 的 AI 虚拟恋人长期记忆系统。让 AI 助手拥有长期陪伴能力：
-认识用户、记住信息、理解偏好、学习人格、保存经历、记录关系变化，并在未来聊天中调用历史记忆。
+基于 **MCP Streamable HTTP** 的 AI 长期记忆系统，支持「日志提炼 → 长期记忆管理 → 自动化维护」生产级方案。
+AI 助手可认识用户、记住信息、理解偏好、学习人格、保存共同经历，并通过定时提炼工作流把每日聊天沉淀为可复用的长期记忆，
+同时保证**幂等**（重复运行不产生重复数据）、**可重试**（失败日志保留并重跑）、**可清理**（超期日志自动清理）。
 
-> 核心流程：聊天 → AI 判断信息价值 → 提取记忆 → 分类保存 → 未来聊天读取。
+> 核心流程：聊天 → 每日日志 → AI 分类/打标签 → 定时提炼 → memory_key 定位 → insert/update → 验证 → processed → 保留 14 天 → 清理。
 
 ## 技术栈（禁止更换）
 
@@ -13,7 +14,44 @@
 - Supabase（`@supabase/supabase-js`，anon 发布密钥）
 - Zod（参数校验）
 
-> 仅读取高价值记忆，不保存全部聊天：用户主动要求记住的、长期偏好、身份信息、长期目标、稳定人格、重要关系事件才落库；普通闲聊、一次性内容、无意义消息不保存。
+---
+
+## 系统架构
+
+```
+┌──────────────┐    chat     ┌──────────────────────────┐
+│  AI 助手/客户端 │ ─────────▶ │  save_daily_log            │
+└──────────────┘             │  (companion_daily_logs)    │
+                             │  processing_status=pending │
+                             └────────────┬───────────────┘
+                                          │  get_unprocessed_logs
+                                          ▼
+                             ┌──────────────────────────┐
+                             │  定时提炼工作流（weekly）  │
+                             │  AI 分类 + importance 标签 │
+                             └────────────┬───────────────┘
+                          memory_key 匹配  │
+            ┌─────────────────────────────┼─────────────────────────────┐
+            ▼                             ▼                             ▼
+   ┌─────────────────┐         ┌────────────────────┐        ┌──────────────────┐
+   │ get_memory_by_key│         │ save_memory         │        │ save_shared_memory│
+   │ 命中→update_memory│         │ (memory_key, 插入)  │        │ (幂等 upsert)     │
+   └────────┬────────┘         └─────────┬──────────┘        └─────────┬────────┘
+            │                            │                            │
+            ▼                            ▼                            ▼
+     companion_memories          companion_memories          shared_memories
+            │                                                    │
+            └──────────── record_extraction_task ───────────────┘
+                            (memory_extraction_logs 仅元数据)
+
+  失败：update_log_status(failed, error_reason) → 下一轮重试
+  成功：update_log_status(processed) → 保留 14 天 → delete_logs 清理
+```
+
+> 表名约定：方案中 `memories` / `daily_logs` / `shared_memories` 在本仓库对应既有表
+> `companion_memories` / `companion_daily_logs` / `shared_memories`（沿用历史命名以兼容线上数据与旧接口）。
+
+---
 
 ## 项目结构
 
@@ -24,18 +62,25 @@ mcp-http-diary-server/
 ├── .env.example            # 环境变量模板（复制为 .env 填写）
 ├── Dockerfile              # 已支持公网部署（Render / Railway / 云服务器）
 ├── README.md
+├── docs/
+│   └── AI-memory-workflow.md   # 自动化维护工作流说明（流程/幂等/删除策略）
 ├── src/
 │   └── index.ts            # MCP HTTP Server 主入口（全部逻辑）
 ├── scripts/
 │   ├── setup-db.mjs        # 按顺序应用 supabase/migrations 下所有迁移
 │   ├── check-schema.mjs    # 检查 diaries.content 列
 │   └── test_new_tools.mjs  # 走真实 HTTP 链路的自检脚本
+├── tests/
+│   └── memory-workflow.test.mjs  # 自动化维护工作流测试（幂等/失败/去重）
 ├── supabase/
 │   └── migrations/
-│       ├── 001_add_content_column.sql   # diaries.content
-│       └── 002_companion_memory_columns.sql  # 新增记忆表细分列
+│       ├── 001_add_content_column.sql
+│       ├── 002_companion_memory_columns.sql
+│       └── 003_memory_automation.sql   # 本次升级：memory_key/处理状态/提炼任务表
 └── test-*.js               # 旧版手写测试（可选）
 ```
+
+---
 
 ## 快速开始
 
@@ -52,40 +97,28 @@ npm install
 cp .env.example .env
 ```
 
-编辑 `.env`：
+编辑 `.env`（必填 `SUPABASE_URL` / `SUPABASE_KEY`）：
 
 ```
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_KEY=your_supabase_anon_key
 PORT=3000
 HOST=0.0.0.0
-# USER_ID=test_couple        # 可选，记忆归属用户，默认 test_couple
-# DATABASE_URL=postgresql://...  # 仅 db:setup 需要（Supabase 数据库连接串）
+USER_ID=test_couple
+LOG_RETENTION_DAYS=14          # 可选，提炼成功后日志保留天数
+# DATABASE_URL=postgresql://...  # 仅 db:setup 需要
 ```
 
 ### 3. 应用数据库迁移（必须）
-
-新工具依赖 `companion_daily_logs`、`shared_memories` 的扩展列，需先应用迁移
-（本地 `.env` 需额外提供 `DATABASE_URL`，即 Supabase Dashboard → Settings → Database → Connection string）：
 
 ```bash
 npm run db:setup
 ```
 
-或直接在 **Supabase SQL Editor** 执行：
-
-```sql
--- 注意：shared_memories 表在控制台建表时已自带 `event` 列（NOT NULL，存共同经历内容），
---       无需新增 content 列，save_shared_memory 直接写入 event。
-
-ALTER TABLE public.companion_daily_logs
-  ADD COLUMN IF NOT EXISTS events TEXT,
-  ADD COLUMN IF NOT EXISTS user_state TEXT,
-  ADD COLUMN IF NOT EXISTS mood_changes TEXT,
-  ADD COLUMN IF NOT EXISTS topics TEXT;
-
-NOTIFY pgrst, 'reload schema';
-```
+或直接在 **Supabase SQL Editor** 依次执行 `supabase/migrations/` 下所有 `.sql`
+（重点是新增的 `003_memory_automation.sql`，它会为 `companion_memories` 增加 `memory_key`、
+为 `companion_daily_logs` 增加 `processing_status` / `error_reason` / `updated_at` / `mood`、
+为 `shared_memories` 增加 `created_at` 与 `importance NOT NULL`、并新建 `memory_extraction_logs`）。
 
 ### 4. 编译运行
 
@@ -104,71 +137,165 @@ curl http://localhost:3000/health
 
 ---
 
-## 可用工具（7 个）
+## MCP 接口说明
 
-保留 `write_diary` / `get_diaries` 用于兼容旧测试。新增 5 个长期记忆工具。
+共 12 个工具：2 个兼容旧接口 + 10 个长期记忆 / 自动化维护工具。
 
-| 工具 | 写入表 | 说明 |
+| 工具 | 写入/读取表 | 说明 |
 |------|--------|------|
 | `write_diary(content, mood?)` | `diaries` | 兼容旧接口：保存一篇日志 |
-| `get_diaries(limit?)` | `diaries` | 兼容旧接口：获取最近日志（默认 10，最大 100） |
-| `save_memory` | `companion_memories` | 保存一条长期记忆 |
-| `recall_memory` | `companion_memories` | 按分类 / 关键词召回历史记忆 |
-| `save_daily_log` | `companion_daily_logs` | 保存每日聊天总结 |
-| `save_shared_memory` | `shared_memories` | 保存共同经历 |
-| `update_memory` | `companion_memories` | 按 id 更新已有记忆（避免重复累积） |
+| `get_diaries(limit?)` | `diaries` | 兼容旧接口：获取最近日志 |
+| `save_memory(category, content, importance?, confidence?, source?, memory_key?)` | `companion_memories` | 保存长期记忆（可选 memory_key 幂等定位） |
+| `get_memory_by_key(memory_key, user_id?)` | `companion_memories` | 按 user_id + memory_key 查询已有记忆 |
+| `recall_memory(category?, keyword?, limit?)` | `companion_memories` | 按分类/关键词召回历史记忆 |
+| `save_daily_log(...)` | `companion_daily_logs` | 保存每日总结（入队 pending） |
+| `save_shared_memory(title, event, importance?)` | `shared_memories` | 保存共同经历（幂等 upsert） |
+| `update_memory(id?/memory_key?, ...)` | `companion_memories` | 更新已有记忆（支持 id 或 memory_key） |
+| `get_unprocessed_logs(limit?, include_failed?)` | `companion_daily_logs` | 拉取 pending / failed 日志 |
+| `update_log_status(id, processing_status, error_reason?)` | `companion_daily_logs` | 更新日志处理状态 |
+| `delete_logs(retention_days?, older_than?)` | `companion_daily_logs` | 删除超期 processed 日志 |
+| `record_extraction_task(id?, task_id?, log_ids?, status?)` | `memory_extraction_logs` | 记录/更新提炼任务（仅元数据） |
 
-### save_memory(category, content, importance?, confidence?, source?)
+### save_memory(category, content, importance?, confidence?, source?, memory_key?)
 
-- `category`（必填，枚举）：`user_profile`(用户信息) / `preference`(用户偏好) / `personality`(人格特点) / `goal`(长期目标) / `skill`(技能能力) / `relationship`(关系模式) / `emotional_pattern`(情绪模式) / `conversation_style`(聊天习惯)
-- `content`（必填）：记忆正文
+- `category`（必填，枚举）：`user_profile` / `preference` / `personality` / `goal` / `skill` / `relationship` / `emotional_pattern` / `conversation_style`
+- `content`（必填）：记忆正文（≤ 4000 字符）
 - `importance`（可选，1–5，默认 3）
 - `confidence`（可选，0–1，默认 0.8）
-- `source`（可选，默认 `conversation`，如 `user_stated`）
+- `source`（可选，默认 `conversation`）
+- `memory_key`（可选，`namespace.topic`）：省略时自动生成。**命名空间必须由 category 推导**（见下表），禁止自由创建。
+
+### memory_key 命名规范
+
+格式 `namespace.topic`，命名空间与 category 强制绑定：
+
+| category | namespace |
+| ------------------ | ------------------ |
+| user_profile | profile |
+| preference | preference |
+| personality | personality |
+| goal | goal |
+| skill | skill |
+| relationship | relationship |
+| emotional_pattern | emotional_pattern |
+| conversation_style | conversation_style |
+
+示例：`profile.basic_info`、`preference.food`、`relationship.first_meet`、`skill.design`。
+
+### get_memory_by_key(memory_key, user_id?)
+
+- 按 `user_id` + `memory_key` 查询；返回 `{ success, found, memory }`。
+- 幂等定位记忆的核心接口，提炼工作流先查后写。
 
 ### recall_memory(category?, keyword?, limit?)
 
-- `category`：按分类过滤
-- `keyword`：对 `content` 做不区分大小写的模糊匹配（`ILIKE`）
-- `limit`（1–100，默认 20）
-- 返回按时间倒序的记忆列表，用于回复前获取用户信息
+- `category`：按分类过滤；`keyword`：对 `content` 做 `ILIKE` 模糊匹配；`limit`（1–100，默认 20）。
 
-### save_daily_log(log_date?, events?, user_state?, mood_changes?, topics?, relationship_state?)
+### save_daily_log(log_date?, events?, user_state?, mood_changes?, topics?, relationship_state?, mood?)
 
-- `log_date`（可选，`YYYY-MM-DD`，默认今天）
-- `events`：当天重要事件
-- `user_state`：用户状态
-- `mood_changes`：情绪变化
-- `topics`：重要话题
-- `relationship_state`：关系状态
-- 代码会把各字段汇总进 `summary` 文本，同时落入各自的细分列
+- 写入 `companion_daily_logs` 并令 `processing_status = 'pending'`（进入提炼队列）。
+- `mood`（可选，整数 -2~2）：当日心情。
+- 同日重复保存仅更新结构化字段，**不重置** `processing_status`（已 processed 的不会被重新入队）。
 
 ### save_shared_memory(title, event, importance?)
 
-- `title`（必填）：共同经历的标题
-- `event`（必填）：经历的核心内容 / 描述（映射到 `shared_memories.event`，该列 NOT NULL）
-- `importance`（可选，1–5，默认 3）
+- 按 `(user_id, title)` **幂等 upsert**：同一标题重复保存更新而非新增。
 
-### update_memory(id, category?, content?, importance?, confidence?, source?)
+### update_memory(id? / memory_key?, category?, content?, importance?, confidence?, source?)
 
-- `id`（必填，UUID 字符串）：要更新的记忆 id（来自 `recall_memory` 返回）
-- 其余字段按需提供，仅更新传入的字段
-- **用于修正过期记忆**（如"喜欢猫"→"喜欢狗"），避免无限累积重复记忆
+- 兼容旧方式：传 `id` 直接更新。
+- 新方式：传 `memory_key`，内部先 `get_memory_by_key` 取 id 再更新。
+- 用于修正过期记忆（如「喜欢猫」→「喜欢狗」），避免无限累积重复记忆。
+
+### get_unprocessed_logs(limit?, include_failed?)
+
+- 默认返回 `pending` + `failed`（可重试）日志；`include_failed=false` 仅返回 `pending`。
+- 供自动化提炼工作流拉取待处理日志。
+
+### update_log_status(id, processing_status, error_reason?)
+
+- `processing_status`：`pending` / `processed` / `failed`。
+- **守卫**：存在 `error_reason` 时拒绝标记为 `processed`（失败不能标记成功）。
+
+### delete_logs(retention_days?, older_than?)
+
+- 仅删除 `processing_status = 'processed'` 且 `updated_at` 早于截止日的日志（`failed` 保留以便重试）。
+- `retention_days` 默认取 `LOG_RETENTION_DAYS`（14）；`older_than` 可覆盖截止日。
+
+### record_extraction_task(id?, task_id?, log_ids?, status?)
+
+- 写入/更新 `memory_extraction_logs`（`pending`/`running`/`success`/`failed`）。
+- **只保存任务元数据，不保存 AI 提炼全文**。
 
 ---
 
-## 数据库映射关系（实测真实 schema）
+## 数据库设计
 
-| 工具 | 表 | 真实列（已确认存在） |
-|------|----|----------------------|
-| `companion_memories` | `companion_memories` | `id`(uuid), `created_at`, `updated_at`, `user_id`, `category`, `content`, `importance`, `confidence`, `source` |
-| `companion_daily_logs` | `companion_daily_logs` | `id`(uuid), `created_at`, `user_id`, `log_date`, `summary`, `relationship_state`, `events`, `user_state`, `mood_changes`, `topics` |
-| `shared_memories` | `shared_memories` | `id`(uuid), `user_id`, `title`, `importance`, `event`(NOT NULL，存经历正文；`content` 为早期误加的遗留列，未使用) |
-| `diaries`（兼容） | `diaries` | `id`, `created_at`, `user_id`, `mood`, `content` |
+| 表 | 关键列 | 说明 |
+|----|--------|------|
+| `companion_memories` | `id`, `user_id`, `category`, `content`(≤4000), `importance`, `confidence`, `source`, `memory_key`(NOT NULL, UNIQUE(user_id, memory_key)), `created_at`, `updated_at` | 长期记忆；`memory_key` 用于幂等定位 |
+| `companion_daily_logs` | `id`, `user_id`(NOT NULL), `log_date`, `summary`, `events`, `user_state`, `mood_changes`, `topics`, `relationship_state`, `mood`(-2~2), `processing_status`(pending/processed/failed), `error_reason`, `created_at`, `updated_at`, UNIQUE(user_id, log_date) | 每日日志；`processing_status` 驱动提炼状态机 |
+| `shared_memories` | `id`, `user_id`, `title`, `event`(NOT NULL), `importance`(NOT NULL), `created_at`, UNIQUE(user_id, title) | 共同经历；按标题幂等 |
+| `memory_extraction_logs` | `id`, `task_id`, `log_ids`(TEXT[]), `status`(pending/running/success/failed), `created_at`, `updated_at` | 提炼任务记录（仅元数据） |
+| `diaries`（兼容） | `id`, `created_at`, `user_id`, `mood`, `content` | 旧版日志本 |
 
-> `companion_daily_logs` 的扩展列（`events`/`user_state`/`mood_changes`/`topics`）由迁移 `002` 添加。`shared_memories` 使用建表时已有的 `event` 列（NOT NULL），未新增列。
-> 注意：`shared_memories` 原始表**没有** `created_at` 列，时间以插入为准。
-> `save_daily_log` 按 `(user_id, log_date)` 做 upsert：同一天重复保存会更新当天记录，不会触发唯一约束报错。
+> 时间统一以 UTC 存储（`TIMESTAMPTZ` / Supabase 默认时区）。
+> `companion_daily_logs` 的扩展列由迁移 `002` 添加；`003` 新增 `processing_status`/`error_reason`/`updated_at`/`mood` 与 `memory_key` 等。
+
+---
+
+## 自动提炼流程
+
+详见 [docs/AI-memory-workflow.md](docs/AI-memory-workflow.md)。要点：
+
+1. **日志入队**：`save_daily_log` 写入，`processing_status = pending`。
+2. **定时提炼**：工作流 `get_unprocessed_logs` 拉取 `pending`/`failed` 日志。
+3. **AI 分类 + 打标签**：归入 `category`、`importance`。
+4. **memory_key 定位**：按 `category → namespace` 生成 `namespace.topic`。
+5. **insert / update**：先 `get_memory_by_key`，命中则 `update_memory`，未命中则 `save_memory`。
+6. **验证成功 → `processed`**；失败 → `failed` + `error_reason`，下一轮重试。
+7. **删除策略**：`processed` 日志保留 `LOG_RETENTION_DAYS`（默认 14）天后由 `delete_logs` 清理；`failed` 不删除。
+8. **幂等**：重复运行不产生重复 `memory` / `shared_memory`（依赖 `memory_key` 与唯一约束）。
+
+---
+
+## 部署方式
+
+服务支持 `HOST` / `PORT` / `LOG_RETENTION_DAYS` 环境变量，MCP 端点为 `https://你的域名/mcp`。
+
+### 方式一：Render（推荐，详细步骤）
+
+项目根目录已提供 `render.yaml`（Blueprint），可一键部署；也可在 Dashboard 手动创建。
+
+1. 把本项目推到 GitHub（`.env` 已被 `.gitignore` 忽略，密钥不会上传）。
+2. Render Dashboard → **New** → **Blueprint** → 连接该 GitHub 仓库 → **Apply**。
+3. 在创建的服务里，给 `SUPABASE_URL` / `SUPABASE_KEY` 填入真实值（标记为 `sync:false`，需手动填）；其余变量已带默认值。
+4. 部署完成后，公网 MCP 端点即 `https://<你的服务名>.onrender.com/mcp`。
+
+> Health Check Path：`/health`。免费版有冷启动（约 30–50s），首次调用可能超时属正常。
+
+### 方式二：云服务器（VPS）
+
+上传项目，安装依赖并构建后运行 `npm start`，确保 `HOST=0.0.0.0`、`PORT` 对外开放。
+通过 `http://你的公网IP:3000/mcp` 访问。
+
+### 方式三：Docker
+
+```bash
+docker build -t ai-memory-mcp .
+docker run -d -p 3000:3000 \
+  -e SUPABASE_URL=... -e SUPABASE_KEY=... \
+  -e HOST=0.0.0.0 -e LOG_RETENTION_DAYS=14 \
+  ai-memory-mcp
+```
+
+### 方式四：Cloudflare Tunnel / ngrok（临时域名）
+
+```bash
+cloudflared tunnel --url http://localhost:3000     # 得到 https://xxx.trycloudflare.com/mcp
+# 或
+ngrok http 3000                                     # 得到 https://xxx.ngrok.io/mcp
+```
 
 ---
 
@@ -178,83 +305,16 @@ curl http://localhost:3000/health
 # 先启动服务（另开终端）
 npm run dev
 
-# 再运行自检（自动等待服务就绪，覆盖 tools/list + 全部新工具写读）
+# 全部新工具写读自检（真实链路）
 node scripts/test_new_tools.mjs
-```
 
-自检会真实写入/读取 Supabase，结束后可手动清理测试产生的记忆行。
+# 自动化维护工作流测试（幂等/失败/去重，需已应用 003 迁移）
+npm run test:workflow
+```
 
 ---
 
-## 部署到公网
-
-服务已支持 `HOST` / `PORT` 环境变量，可直接部署到公网，MCP 端点为：
-
-```
-https://你的域名/mcp
-```
-
-### 部署到 Render（推荐，详细步骤）
-
-项目根目录已提供 `render.yaml`（Blueprint），可一键部署；也可在 Dashboard 手动创建。
-
-#### A. 用 render.yaml 一键部署
-1. 把本项目推到 GitHub（`.env` 已被 `.gitignore` 忽略，密钥不会上传）。
-2. Render Dashboard → **New** → **Blueprint** → 连接该 GitHub 仓库 → **Apply**。
-3. 在创建的服务里，给 `SUPABASE_URL` / `SUPABASE_KEY` 填入真实值（这两个在 `render.yaml` 中标记为 `sync:false`，需手动填；其余变量已带默认值）。
-4. 部署完成后，公网 MCP 端点即：
-   ```
-   https://<你的服务名>.onrender.com/mcp
-   ```
-
-#### B. 手动在 Dashboard 创建 Web Service
-1. **New** → **Web Service** → 连接 GitHub 仓库。
-2. **Runtime**: Node；**Build Command**: `npm install && npm run build`；**Start Command**: `npm start`。
-3. **Health Check Path**: `/health`（代码已提供 `GET /health`）。
-4. **Environment Variables**：
-
-   | Key | Value | 说明 |
-   |-----|-------|------|
-   | `SUPABASE_URL` | 你的 Supabase 项目 URL | 必填 |
-   | `SUPABASE_KEY` | 你的 Supabase anon key | 必填 |
-   | `HOST` | `0.0.0.0` | 必填（公网监听） |
-   | `PORT` | **不填** | Render 运行时自动注入，app 已读取 |
-   | `USER_ID` | 可选 | 记忆归属用户，默认 `test_couple` |
-   | `CORS_ORIGIN` | 可选 | 默认允许所有来源 |
-
-5. 免费版（Free）有**冷启动**（约 30–50s），首次调用可能超时属正常；付费版无此问题。
-
-> Railway / Fly.io 配置类似：构建 `npm install && npm run build`、启动 `npm start`、设上述环境变量即可。
-
-### 方式二：云服务器（VPS）
-
-上传项目，安装依赖并构建后运行 `npm start`，确保 `HOST=0.0.0.0`、
-`PORT` 对外开放。通过 `http://你的公网IP:3000/mcp` 访问。
-
-### 方式三：Cloudflare Tunnel（免费临时域名）
-
-```bash
-cloudflared tunnel --url http://localhost:3000
-```
-
-得到 `https://xxx.trycloudflare.com/mcp`。
-
-### 方式四：ngrok
-
-```bash
-ngrok http 3000
-```
-
-得到 `https://xxx.ngrok.io/mcp`。
-
----
-
-## MCP 协议支持
-
-- ✅ initialize / ping / tools/list / tools/call / notifications/
-- ✅ 兼容 `POST /` 与 `POST /mcp` 两个入口
-
-## 环境变量
+## 环境变量说明
 
 | 变量 | 必填 | 说明 | 默认值 |
 |------|------|------|--------|
@@ -263,8 +323,16 @@ ngrok http 3000
 | `PORT` | 否 | HTTP 监听端口 | 3000 |
 | `HOST` | 否 | 监听地址 | 0.0.0.0 |
 | `USER_ID` | 否 | 记忆归属用户 | test_couple |
+| `LOG_RETENTION_DAYS` | 否 | 提炼成功后每日日志保留天数 | 14 |
 | `DATABASE_URL` | 仅 db:setup | Supabase 数据库连接串 | - |
 | `CORS_ORIGIN` | 否 | CORS 来源（`true` 表示允许全部） | true |
+
+---
+
+## MCP 协议支持
+
+- ✅ initialize / ping / tools/list / tools/call / notifications/
+- ✅ 兼容 `POST /` 与 `POST /mcp` 两个入口
 
 ## 技术栈
 

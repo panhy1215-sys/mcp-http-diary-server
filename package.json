@@ -1,7 +1,7 @@
 {
   "name": "mcp-http-diary-server",
   "version": "1.0.0",
-  "description": "MCP Streamable HTTP Server - 双人日志本 (Supabase)",
+  "description": "AI 长期记忆系统 - 自动化维护 MCP Server (Supabase)",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -13,7 +13,8 @@
     "db:check": "node scripts/check-schema.mjs",
     "test:supabase": "node test-supabase.js",
     "test:mcp": "node test-mcp.js",
-    "test:tools": "node scripts/test_new_tools.mjs"
+    "test:tools": "node scripts/test_new_tools.mjs",
+    "test:workflow": "node tests/memory-workflow.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
