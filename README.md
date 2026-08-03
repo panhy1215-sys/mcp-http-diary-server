@@ -139,7 +139,7 @@ curl http://localhost:3000/health
 
 ## MCP 接口说明
 
-共 12 个工具：2 个兼容旧接口 + 10 个长期记忆 / 自动化维护工具。
+共 20 个工具：2 个兼容旧接口 + 18 个长期记忆 / 自动化维护工具（含 V1.1 生命周期闭环 8 个新工具）。
 
 | 工具 | 写入/读取表 | 说明 |
 |------|--------|------|
@@ -155,6 +155,14 @@ curl http://localhost:3000/health
 | `update_log_status(id, processing_status, error_reason?)` | `companion_daily_logs` | 更新日志处理状态 |
 | `delete_logs(retention_days?, older_than?)` | `companion_daily_logs` | 删除超期 processed 日志 |
 | `record_extraction_task(id?, task_id?, log_ids?, status?)` | `memory_extraction_logs` | 记录/更新提炼任务（仅元数据） |
+| `claim_daily_log(id)` | `companion_daily_logs` | **V1.1** 原子领取 pending→processing，retry_count 自增（防并发重复消费） |
+| `mark_log_processed(id, extract_task_id?)` | `companion_daily_logs` | **V1.1** 标记成功 processed，retry_count 归零，写 processed_at / extract_task_id |
+| `mark_log_failed(id, error_reason?)` | `companion_daily_logs` | **V1.1** 失败：retry_count<3 回滚 pending，≥3 标记 failed |
+| `recover_stuck_logs(timeout_minutes?)` | `companion_daily_logs` | **V1.1** 超时恢复：stuck processing 按 retry_count 回滚/失败 |
+| `reconcile_log_statuses()` | `companion_daily_logs` | **V1.1** 历史修复：无 extraction_results 的 processed 回滚 pending |
+| `record_extraction_result(task_id, log_id, memory_id, user_id?)` | `memory_extraction_results` | **V1.1** 写日志↔memory 关联（log,task 唯一，先删后插幂等） |
+| `get_shared_memories(user_id?, title?, keyword?, limit?)` | `shared_memories` | **V1.1** 读取共同经历（title 精确 / keyword 模糊，返回含 event） |
+| `get_extraction_tasks(user_id?, status?, task_id?, limit?)` | `memory_extraction_logs` | **V1.1** 查询提炼任务（task_id/log_ids/status/时间） |
 
 ### save_memory(category, content, importance?, confidence?, source?, memory_key?)
 
@@ -214,7 +222,7 @@ curl http://localhost:3000/health
 
 ### update_log_status(id, processing_status, error_reason?)
 
-- `processing_status`：`pending` / `processed` / `failed`。
+- `processing_status`：`pending` / `processing` / `processed` / `failed`（四态状态机）。
 - **守卫**：存在 `error_reason` 时拒绝标记为 `processed`（失败不能标记成功）。
 
 ### delete_logs(retention_days?, older_than?)
@@ -234,9 +242,10 @@ curl http://localhost:3000/health
 | 表 | 关键列 | 说明 |
 |----|--------|------|
 | `companion_memories` | `id`, `user_id`, `category`, `content`(≤4000), `importance`, `confidence`, `source`, `memory_key`(NOT NULL, UNIQUE(user_id, memory_key)), `created_at`, `updated_at` | 长期记忆；`memory_key` 用于幂等定位 |
-| `companion_daily_logs` | `id`, `user_id`(NOT NULL), `log_date`, `summary`, `events`, `user_state`, `mood_changes`, `topics`, `relationship_state`, `mood`(-2~2), `processing_status`(pending/processed/failed), `error_reason`, `created_at`, `updated_at`, UNIQUE(user_id, log_date) | 每日日志；`processing_status` 驱动提炼状态机 |
+| `companion_daily_logs` | `id`, `user_id`(NOT NULL), `log_date`, `summary`, `events`, `user_state`, `mood_changes`, `topics`, `relationship_state`, `mood`(-2~2), `processing_status`(pending/processing/processed/failed), `error_reason`, `retry_count`(DEFAULT 0), `processing_started_at`, `processed_at`, `extract_task_id`, `created_at`, `updated_at`, UNIQUE(user_id, log_date) | 每日日志；四态状态机驱动提炼闭环（见 V1.1） |
 | `shared_memories` | `id`, `user_id`, `title`, `event`(NOT NULL), `importance`(NOT NULL), `created_at`, UNIQUE(user_id, title) | 共同经历；按标题幂等 |
-| `memory_extraction_logs` | `id`, `task_id`, `log_ids`(TEXT[]), `status`(pending/running/success/failed), `created_at`, `updated_at` | 提炼任务记录（仅元数据） |
+| `memory_extraction_logs` | `id`, `user_id`, `task_id`, `log_ids`(TEXT[]), `status`(pending/running/success/failed), `created_at`, `updated_at` | 提炼任务记录（仅元数据） |
+| `memory_extraction_results` | `id`, `user_id`, `task_id`, `log_id`, `memory_id`, `created_at`, UNIQUE(log_id, task_id) | **V1.1** 日志↔memory 关联；保证提炼幂等（不删 memory 本身） |
 | `diaries`（兼容） | `id`, `created_at`, `user_id`, `mood`, `content` | 旧版日志本 |
 
 > 时间统一以 UTC 存储（`TIMESTAMPTZ` / Supabase 默认时区）。
@@ -310,6 +319,9 @@ node scripts/test_new_tools.mjs
 
 # 自动化维护工作流测试（幂等/失败/去重，需已应用 003 迁移）
 npm run test:workflow
+
+# V1.1 生命周期闭环测试（tools/list + 共享记忆 + 状态流转 + 任务查询，需已应用 004 迁移）
+npm run test:v11
 ```
 
 ---
@@ -340,3 +352,36 @@ npm run test:workflow
 - Supabase JS Client
 - MCP Streamable HTTP（无状态，每次请求新建 Server 实例）
 - Zod 参数校验
+
+---
+
+## V1.1 变更（记忆生命周期闭环）
+
+> 迁移文件：`supabase/migrations/004_lifecycle_v1.1.sql`（幂等，可重复执行）。
+
+### 修复目标（不改整体架构，仅闭环）
+
+1. **daily_logs 状态机升级为四态**：`pending → processing → processed`，异常 `processing → pending(failed 可重试)` / `processing → failed(retry 耗尽)`。
+2. **并发防重**：`claim_daily_log` 走 `UPDATE ... WHERE processing_status='pending'`（原子条件更新）+ `retry_count` 自增，多个 worker 不会重复消费同一条日志。
+3. **retry 阈值**：`mark_log_failed` 读取 `retry_count`，`<3` 回滚 `pending`（可重试），`≥3` 标记 `failed` 并记录 `error_reason`。
+4. **超时恢复**：`recover_stuck_logs(timeout_minutes=30)` 将卡在 `processing` 超过阈值的日志按 `retry_count` 回滚/失败。
+5. **日志↔memory 关联 + 提炼幂等（新表 `memory_extraction_results`）**：`record_extraction_result` 按 `(log_id, task_id)` 唯一约束 + 先删后插，保证重复提炼不产生重复结果；**不删除** `companion_memories` 中的 memory 本身（被其他任务引用则保留）。
+6. **历史数据修复**：`reconcile_log_statuses()` 不盲目"summary 存在即 processed"——仅将 `processed` 但无任何 `memory_extraction_results` 关联的日志回滚为 `pending`，交由真实提炼生成结果。
+7. **新增查询工具**：`get_shared_memories`（title 精确 / keyword 模糊，返回含 `event`）、`get_extraction_tasks`（按 user_id / status / task_id 过滤）。
+
+### V1.1 新增 8 个工具
+
+`claim_daily_log` · `mark_log_processed` · `mark_log_failed` · `recover_stuck_logs` · `reconcile_log_statuses` · `record_extraction_result` · `get_shared_memories` · `get_extraction_tasks`
+
+### 状态机
+
+```
+            claim (retry_count+1)
+   pending ─────────────────────► processing
+      ▲                              │   ├─ mark_log_processed ─► processed (retry_count=0, processed_at)
+      │                              │   └─ mark_log_failed
+      │              retry_count<3   │            │
+      └─────────────────────────────┘            └─ retry_count>=3 ─► failed
+   (recover: processing 超时 → <3 pending / >=3 failed)
+```
+

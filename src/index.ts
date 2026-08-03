@@ -77,8 +77,8 @@ const CATEGORY_NAMESPACE = {
   conversation_style: "conversation_style",
 };
 
-// 日志处理状态（三态）
-const PROCESSING_STATUSES = ["pending", "processed", "failed"];
+// 日志处理状态（四态）：pending -> processing -> processed，异常 processing -> pending/failed
+const PROCESSING_STATUSES = ["pending", "processing", "processed", "failed"];
 const ProcessingStatusEnum = z.enum(PROCESSING_STATUSES);
 
 // 提炼任务状态（四态）
@@ -593,6 +593,7 @@ async function recordExtractionTask(args) {
   const { data: inserted, error } = await supabase
     .from("memory_extraction_logs")
     .insert({
+      user_id: USER_ID,
       task_id: data.task_id || null,
       log_ids: data.log_ids || [],
       status: data.status,
@@ -608,13 +609,229 @@ async function recordExtractionTask(args) {
 }
 
 // ---------------------------------------------------------------------------
+// V1.1：daily_logs 状态机（P0）
+// ---------------------------------------------------------------------------
+
+const ClaimDailyLogSchema = z.object({ id: z.string().min(1) });
+
+async function claimDailyLog(args) {
+  const data = ClaimDailyLogSchema.parse(args);
+  // 原子条件更新：仅 pending 可被领取，并自增 retry_count（防并发重复消费）
+  const { data: rows, error } = await supabase.rpc("claim_pending_daily_log", { p_id: data.id });
+  if (error) {
+    logTool("claim_daily_log", false, formatSupabaseError(error));
+    throw new Error(formatSupabaseError(error));
+  }
+  const claimed = Array.isArray(rows) && rows.length > 0;
+  logTool("claim_daily_log", true, `id=${data.id} claimed=${claimed}`);
+  return { success: true, claimed, log: claimed ? rows[0] : null };
+}
+
+const MarkLogProcessedSchema = z.object({
+  id: z.string().min(1),
+  extract_task_id: z.string().optional(),
+});
+
+async function markLogProcessed(args) {
+  const data = MarkLogProcessedSchema.parse(args);
+  const now = new Date().toISOString();
+  const { data: updated, error } = await supabase
+    .from("companion_daily_logs")
+    .update({
+      processing_status: "processed",
+      retry_count: 0,
+      processed_at: now,
+      processing_started_at: null,
+      extract_task_id: data.extract_task_id ?? null,
+      error_reason: null,
+      updated_at: now,
+    })
+    .eq("id", data.id)
+    .eq("processing_status", "processing")
+    .select()
+    .single();
+  if (error) {
+    logTool("mark_log_processed", false, formatSupabaseError(error));
+    throw new Error(formatSupabaseError(error));
+  }
+  logTool("mark_log_processed", true, `id=${data.id} processed_at=${now}`);
+  return {
+    success: true,
+    id: updated.id,
+    processing_status: updated.processing_status,
+    processed_at: updated.processed_at,
+  };
+}
+
+const MarkLogFailedSchema = z.object({
+  id: z.string().min(1),
+  error_reason: z.string().optional(),
+});
+
+async function markLogFailed(args) {
+  const data = MarkLogFailedSchema.parse(args);
+  // 读取当前 retry_count 与状态，决定回滚 pending 还是标记 failed
+  const { data: cur, error: e1 } = await supabase
+    .from("companion_daily_logs")
+    .select("retry_count, processing_status")
+    .eq("id", data.id)
+    .maybeSingle();
+  if (e1) {
+    logTool("mark_log_failed", false, formatSupabaseError(e1));
+    throw new Error(formatSupabaseError(e1));
+  }
+  if (!cur || cur.processing_status !== "processing") {
+    logTool("mark_log_failed", true, `跳过：当前状态=${cur?.processing_status}`);
+    return { success: true, skipped: true, current_status: cur?.processing_status ?? null };
+  }
+  const now = new Date().toISOString();
+  const giveUp = (cur.retry_count ?? 0) >= 3;
+  const patch = {
+    processing_status: giveUp ? "failed" : "pending",
+    error_reason: data.error_reason ?? null,
+    updated_at: now,
+  };
+  if (giveUp) patch.processing_started_at = null;
+  const { data: updated, error } = await supabase
+    .from("companion_daily_logs")
+    .update(patch)
+    .eq("id", data.id)
+    .eq("processing_status", "processing")
+    .select()
+    .single();
+  if (error) {
+    logTool("mark_log_failed", false, formatSupabaseError(error));
+    throw new Error(formatSupabaseError(error));
+  }
+  logTool("mark_log_failed", true, `id=${data.id} -> ${updated.processing_status} (retry=${cur.retry_count})`);
+  return {
+    success: true,
+    id: updated.id,
+    processing_status: updated.processing_status,
+    retry_count: cur.retry_count,
+  };
+}
+
+const RecoverStuckLogsSchema = z.object({
+  timeout_minutes: z.number().int().min(1).max(1440).optional().default(30),
+});
+
+async function recoverStuckLogs(args) {
+  const data = RecoverStuckLogsSchema.parse(args);
+  const { data: n, error } = await supabase.rpc("recover_stuck_daily_logs", {
+    timeout_minutes: data.timeout_minutes,
+  });
+  if (error) {
+    logTool("recover_stuck_logs", false, formatSupabaseError(error));
+    throw new Error(formatSupabaseError(error));
+  }
+  logTool("recover_stuck_logs", true, `恢复 ${n} 条（timeout=${data.timeout_minutes}min）`);
+  return { success: true, recovered_count: n, timeout_minutes: data.timeout_minutes };
+}
+
+async function reconcileLogStatuses() {
+  const { data: n, error } = await supabase.rpc("reconcile_daily_log_statuses");
+  if (error) {
+    logTool("reconcile_log_statuses", false, formatSupabaseError(error));
+    throw new Error(formatSupabaseError(error));
+  }
+  logTool("reconcile_log_statuses", true, `回滚 ${n} 条未验证的 processed 日志`);
+  return { success: true, reconciled_count: n };
+}
+
+// ---------------------------------------------------------------------------
+// V1.1：提炼结果写入（P1 幂等）+ 查询工具
+// ---------------------------------------------------------------------------
+
+const RecordExtractionResultSchema = z.object({
+  task_id: z.string().min(1),
+  log_id: z.string().min(1),
+  memory_id: z.string().min(1),
+  user_id: z.string().optional(),
+});
+
+async function recordExtractionResult(args) {
+  const data = RecordExtractionResultSchema.parse(args);
+  const uid = data.user_id || USER_ID;
+  // 先清旧 (log_id, task_id) 结果，再插入 -> 同一组合仅一条（不删 memory 本身）
+  const { data: rows, error } = await supabase.rpc("record_extraction_result", {
+    p_user_id: uid,
+    p_task_id: data.task_id,
+    p_log_id: data.log_id,
+    p_memory_id: data.memory_id,
+  });
+  if (error) {
+    logTool("record_extraction_result", false, formatSupabaseError(error));
+    throw new Error(formatSupabaseError(error));
+  }
+  logTool("record_extraction_result", true, `task=${data.task_id} log=${data.log_id} memory=${data.memory_id}`);
+  return { success: true, result: rows?.[0] ?? null };
+}
+
+const GetSharedMemoriesSchema = z.object({
+  user_id: z.string().optional(),
+  title: z.string().optional(),
+  keyword: z.string().optional(),
+  limit: z.number().int().min(1).max(200).optional().default(20),
+});
+
+async function getSharedMemories(args) {
+  const data = GetSharedMemoriesSchema.parse(args);
+  const uid = data.user_id || USER_ID;
+  let query = supabase
+    .from("shared_memories")
+    .select("*")
+    .eq("user_id", uid)
+    .order("created_at", { ascending: false })
+    .limit(data.limit);
+  if (data.title && data.title.trim()) {
+    query = query.eq("title", data.title.trim()); // 标题精确查询
+  } else if (data.keyword && data.keyword.trim()) {
+    query = query.ilike("event", `%${data.keyword.trim()}%`); // 关键词模糊匹配事件内容
+  }
+  const { data: rows, error } = await query;
+  if (error) {
+    logTool("get_shared_memories", false, formatSupabaseError(error));
+    throw new Error(formatSupabaseError(error));
+  }
+  logTool("get_shared_memories", true, `返回 ${rows?.length || 0} 条`);
+  return { success: true, memories: rows || [] };
+}
+
+const GetExtractionTasksSchema = z.object({
+  user_id: z.string().optional(),
+  status: ExtractionStatusEnum.optional(),
+  task_id: z.string().optional(),
+  limit: z.number().int().min(1).max(200).optional().default(50),
+});
+
+async function getExtractionTasks(args) {
+  const data = GetExtractionTasksSchema.parse(args);
+  let query = supabase
+    .from("memory_extraction_logs")
+    .select("task_id, log_ids, status, created_at, updated_at")
+    .order("created_at", { ascending: false })
+    .limit(data.limit);
+  if (data.user_id) query = query.eq("user_id", data.user_id);
+  if (data.status) query = query.eq("status", data.status);
+  if (data.task_id) query = query.eq("task_id", data.task_id);
+  const { data: rows, error } = await query;
+  if (error) {
+    logTool("get_extraction_tasks", false, formatSupabaseError(error));
+    throw new Error(formatSupabaseError(error));
+  }
+  logTool("get_extraction_tasks", true, `返回 ${rows?.length || 0} 条`);
+  return { success: true, tasks: rows || [] };
+}
+
+// ---------------------------------------------------------------------------
 // MCP Server 注册
 // ---------------------------------------------------------------------------
 
 function createMcpServer() {
   const server = new McpServer({
     name: "companion-memory-mcp",
-    version: "3.0.0",
+    version: "3.1.0",
   });
 
   // 兼容保留
@@ -802,6 +1019,135 @@ function createMcpServer() {
     },
     async (args) => ({
       content: [{ type: "text", text: JSON.stringify(await recordExtractionTask(args), null, 2) }],
+    })
+  );
+
+  // -------------------------------------------------------------------------
+  // V1.1 新增工具
+  // -------------------------------------------------------------------------
+
+  // 领取待提炼日志（原子条件更新，防并发重复消费）
+  server.registerTool(
+    "claim_daily_log",
+    {
+      description:
+        "领取一条 pending 日志进入 processing（原子条件更新 WHERE processing_status='pending'，并自增 retry_count）。返回 claimed=true 表示领取成功；false 表示已被其他worker领取。",
+      inputSchema: { id: z.string().min(1) },
+    },
+    async (args) => ({
+      content: [{ type: "text", text: JSON.stringify(await claimDailyLog(args), null, 2) }],
+    })
+  );
+
+  // 标记提炼成功
+  server.registerTool(
+    "mark_log_processed",
+    {
+      description:
+        "标记日志提炼成功：processing_status='processed'，retry_count 归零，记录 processed_at 与 extract_task_id（条件更新仅对 processing 生效）。",
+      inputSchema: {
+        id: z.string().min(1),
+        extract_task_id: z.string().optional(),
+      },
+    },
+    async (args) => ({
+      content: [{ type: "text", text: JSON.stringify(await markLogProcessed(args), null, 2) }],
+    })
+  );
+
+  // 标记提炼失败（按 retry_count 决定回滚 pending 或标记 failed）
+  server.registerTool(
+    "mark_log_failed",
+    {
+      description:
+        "标记提炼失败：读取 retry_count，<3 回滚 pending（可重试），>=3 标记 failed 并记录 error_reason。条件更新仅对 processing 生效。",
+      inputSchema: {
+        id: z.string().min(1),
+        error_reason: z.string().optional(),
+      },
+    },
+    async (args) => ({
+      content: [{ type: "text", text: JSON.stringify(await markLogFailed(args), null, 2) }],
+    })
+  );
+
+  // 超时恢复
+  server.registerTool(
+    "recover_stuck_logs",
+    {
+      description:
+        "超时恢复：将 processing 且超过 timeout_minutes（默认30）分钟的日志，retry_count<3 回滚 pending，>=3 标记 failed。返回恢复条数。",
+      inputSchema: { timeout_minutes: z.number().int().min(1).max(1440).optional() },
+    },
+    async (args) => ({
+      content: [{ type: "text", text: JSON.stringify(await recoverStuckLogs(args), null, 2) }],
+    })
+  );
+
+  // 历史数据修复
+  server.registerTool(
+    "reconcile_log_statuses",
+    {
+      description:
+        "历史数据修复：不盲目“summary 存在即 processed”。仅将 processing_status='processed' 但无任何 memory_extraction_results 关联的日志回滚为 pending，交由真实提炼生成结果。返回回滚条数。",
+      inputSchema: {},
+    },
+    async () => ({
+      content: [{ type: "text", text: JSON.stringify(await reconcileLogStatuses(), null, 2) }],
+    })
+  );
+
+  // 写入提炼结果（P1 幂等）
+  server.registerTool(
+    "record_extraction_result",
+    {
+      description:
+        "记录一条提炼结果关联（log->memory），按 (log_id, task_id) 幂等：先清旧结果再插入，不删除 companion_memories 中的 memory 本身。",
+      inputSchema: {
+        task_id: z.string().min(1),
+        log_id: z.string().min(1),
+        memory_id: z.string().min(1),
+        user_id: z.string().optional(),
+      },
+    },
+    async (args) => ({
+      content: [{ type: "text", text: JSON.stringify(await recordExtractionResult(args), null, 2) }],
+    })
+  );
+
+  // 读取共同经历（支持 user_id / title 精确 / keyword 模糊 + limit）
+  server.registerTool(
+    "get_shared_memories",
+    {
+      description:
+        "读取共同经历（shared_memories）。支持 user_id、title 精确查询、keyword 模糊匹配 event，返回字段与数据库一致（含 event）。",
+      inputSchema: {
+        user_id: z.string().optional(),
+        title: z.string().optional(),
+        keyword: z.string().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+    },
+    async (args) => ({
+      content: [{ type: "text", text: JSON.stringify(await getSharedMemories(args), null, 2) }],
+    })
+  );
+
+  // 查询提炼任务
+  server.registerTool(
+    "get_extraction_tasks",
+    {
+      description:
+        "查询提炼任务（memory_extraction_logs），支持 user_id / status / task_id / limit 过滤。返回 task_id, log_ids, status, created_at, updated_at。",
+      inputSchema: {
+        user_id: z.string().optional(),
+        status: ExtractionStatusEnum.optional(),
+        task_id: z.string().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+    },
+    async (args) => ({
+      content: [{ type: "text", text: JSON.stringify(await getExtractionTasks(args), null, 2) }],
     })
   );
 

@@ -14,7 +14,8 @@
     "test:supabase": "node test-supabase.js",
     "test:mcp": "node test-mcp.js",
     "test:tools": "node scripts/test_new_tools.mjs",
-    "test:workflow": "node tests/memory-workflow.test.mjs"
+    "test:workflow": "node tests/memory-workflow.test.mjs",
+    "test:v11": "node tests/v1.1-lifecycle.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
