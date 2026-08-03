@@ -43,16 +43,19 @@ const { tools } = await client.listTools();
 const names = tools.map((t) => t.name).sort();
 console.log("\n[tools/list] 当前工具:", names.join(", "));
 const expected = [
-  "get_diaries",
   "recall_memory",
   "save_daily_log",
   "save_memory",
   "save_shared_memory",
   "update_memory",
-  "write_diary",
 ];
+// 已下线的日记类工具，必须不存在
+const removed = ["write_diary", "get_diaries"];
 for (const e of expected) {
   assert(names.includes(e), `工具存在: ${e}`);
+}
+for (const r of removed) {
+  assert(!names.includes(r), `工具已下线: ${r}`);
 }
 
 // 2) save_memory

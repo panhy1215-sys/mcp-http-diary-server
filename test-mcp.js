@@ -69,16 +69,29 @@ async function main() {
   console.log("Body:", toolsResult.body);
   console.log();
 
-  console.log("=== 测试 3: tools/call write_diary ===");
+  // 确认日记类工具已下线
+  const listedTools = (toolsResult.body.match(/"name":"([a-z_]+)"/g) || []).map((s) =>
+    s.replace(/"name":"|"/g, "")
+  );
+  for (const removed of ["write_diary", "get_diaries"]) {
+    console.log(
+      `[下线校验] ${removed}: ${listedTools.includes(removed) ? "❌ 仍然存在" : "✅ 已移除"}`
+    );
+  }
+  console.log();
+
+  console.log("=== 测试 3: tools/call save_daily_log ===");
   const writeResult = await postRequest("/mcp", {
     jsonrpc: "2.0",
     id: 3,
     method: "tools/call",
     params: {
-      name: "write_diary",
+      name: "save_daily_log",
       arguments: {
-        content: "测试日记：MCP SDK 接入测试",
-        mood: "开心",
+        log_date: new Date().toISOString().slice(0, 10),
+        events: "测试聊天记录：MCP SDK 接入测试",
+        topics: "MCP 自检",
+        mood: 1,
       },
     },
   });
@@ -86,13 +99,13 @@ async function main() {
   console.log("Body:", writeResult.body);
   console.log();
 
-  console.log("=== 测试 4: tools/call get_diaries ===");
+  console.log("=== 测试 4: tools/call recall_memory ===");
   const getResult = await postRequest("/mcp", {
     jsonrpc: "2.0",
     id: 4,
     method: "tools/call",
     params: {
-      name: "get_diaries",
+      name: "recall_memory",
       arguments: { limit: 5 },
     },
   });

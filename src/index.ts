@@ -125,50 +125,11 @@ function resolveMemoryKey(category, memoryKey) {
 }
 
 // ---------------------------------------------------------------------------
-// 兼容保留：write_diary / get_diaries
+// 通用错误匹配（供 Supabase 容错判断使用）
 // ---------------------------------------------------------------------------
-
-const WriteDiarySchema = z.object({
-  content: z.string().min(1),
-  mood: z.string().optional().default("未记录"),
-});
-
-const GetDiarySchema = z.object({
-  limit: z.number().int().min(1).max(100).optional().default(10),
-});
 
 const SCHEMA_CACHE_ERROR = /schema cache|PGRST204/i;
 const MISSING_COLUMN = /42703|does not exist/i;
-
-async function writeDiary(args) {
-  const data = WriteDiarySchema.parse(args);
-  const { error } = await supabase
-    .from("diaries")
-    .insert({ user_id: USER_ID, content: data.content, mood: data.mood });
-
-  if (error) {
-    logTool("write_diary", false, formatSupabaseError(error));
-    throw new Error(formatSupabaseError(error));
-  }
-  logTool("write_diary", true, "日记保存成功");
-  return { success: true, message: "日记保存成功" };
-}
-
-async function getDiaries(args) {
-  const data = GetDiarySchema.parse(args);
-  const { data: diaries, error } = await supabase
-    .from("diaries")
-    .select("*")
-    .eq("user_id", USER_ID)
-    .order("created_at", { ascending: false })
-    .limit(data.limit);
-
-  if (error) {
-    logTool("get_diaries", false, formatSupabaseError(error));
-    throw new Error(formatSupabaseError(error));
-  }
-  return { success: true, diaries: diaries || [] };
-}
 
 // ---------------------------------------------------------------------------
 // 新增：save_memory —— 保存长期记忆（支持 memory_key 幂等定位）
@@ -831,33 +792,10 @@ async function getExtractionTasks(args) {
 function createMcpServer() {
   const server = new McpServer({
     name: "companion-memory-mcp",
-    version: "3.1.0",
+    version: "3.2.0",
   });
 
-  // 兼容保留
-  server.registerTool(
-    "write_diary",
-    {
-      description: "保存一篇日志到双人日志本（兼容旧接口）",
-      inputSchema: { content: z.string().min(1), mood: z.string().optional() },
-    },
-    async (args) => ({
-      content: [{ type: "text", text: JSON.stringify(await writeDiary(args), null, 2) }],
-    })
-  );
-
-  server.registerTool(
-    "get_diaries",
-    {
-      description: "获取最近的日志列表（兼容旧接口）",
-      inputSchema: { limit: z.number().optional() },
-    },
-    async (args) => ({
-      content: [{ type: "text", text: JSON.stringify(await getDiaries(args), null, 2) }],
-    })
-  );
-
-  // 新增：长期记忆
+  // 长期记忆
   server.registerTool(
     "save_memory",
     {

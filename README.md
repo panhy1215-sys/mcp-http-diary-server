@@ -139,12 +139,14 @@ curl http://localhost:3000/health
 
 ## MCP 接口说明
 
-共 20 个工具：2 个兼容旧接口 + 18 个长期记忆 / 自动化维护工具（含 V1.1 生命周期闭环 8 个新工具）。
+共 18 个工具，全部服务于长期记忆与自动化维护（含 V1.1 生命周期闭环 8 个新工具）。
+
+> **工具瘦身说明**：`write_diary` / `get_diaries` 两个「用户主动写日记 / 查看日记」的旧兼容接口已于 V1.2 下线。
+> 本服务是 AI 长期记忆系统，不是日记应用；聊天记录统一由 `save_daily_log` 写入 `companion_daily_logs` 后进入提炼流水线。
+> 注：仅移除 MCP 工具注册，`diaries` 表与其历史数据保留不动。
 
 | 工具 | 写入/读取表 | 说明 |
 |------|--------|------|
-| `write_diary(content, mood?)` | `diaries` | 兼容旧接口：保存一篇日志 |
-| `get_diaries(limit?)` | `diaries` | 兼容旧接口：获取最近日志 |
 | `save_memory(category, content, importance?, confidence?, source?, memory_key?)` | `companion_memories` | 保存长期记忆（可选 memory_key 幂等定位） |
 | `get_memory_by_key(memory_key, user_id?)` | `companion_memories` | 按 user_id + memory_key 查询已有记忆 |
 | `recall_memory(category?, keyword?, limit?)` | `companion_memories` | 按分类/关键词召回历史记忆 |
@@ -246,7 +248,7 @@ curl http://localhost:3000/health
 | `shared_memories` | `id`, `user_id`, `title`, `event`(NOT NULL), `importance`(NOT NULL), `created_at`, UNIQUE(user_id, title) | 共同经历；按标题幂等 |
 | `memory_extraction_logs` | `id`, `user_id`, `task_id`, `log_ids`(TEXT[]), `status`(pending/running/success/failed), `created_at`, `updated_at` | 提炼任务记录（仅元数据） |
 | `memory_extraction_results` | `id`, `user_id`, `task_id`, `log_id`, `memory_id`, `created_at`, UNIQUE(log_id, task_id) | **V1.1** 日志↔memory 关联；保证提炼幂等（不删 memory 本身） |
-| `diaries`（兼容） | `id`, `created_at`, `user_id`, `mood`, `content` | 旧版日志本 |
+| `diaries`（已弃用） | `id`, `created_at`, `user_id`, `mood`, `content` | 旧版日志本；V1.2 起无 MCP 工具读写，仅保留历史数据 |
 
 > 时间统一以 UTC 存储（`TIMESTAMPTZ` / Supabase 默认时区）。
 > `companion_daily_logs` 的扩展列由迁移 `002` 添加；`003` 新增 `processing_status`/`error_reason`/`updated_at`/`mood` 与 `memory_key` 等。
