@@ -10,7 +10,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_KEY;
+// 优先使用 service_role key（绕过 RLS，ECS 服务端专用），fallback 到 anon key
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY;
+const USING_SERVICE_ROLE = !!process.env.SUPABASE_SERVICE_ROLE_KEY;
 const CORS_ORIGIN = process.env.CORS_ORIGIN || true;
 
 const PORT = Number(process.env.PORT || 3000);
@@ -25,7 +27,7 @@ if (!SUPABASE_URL) {
   process.exit(1);
 }
 if (!SUPABASE_KEY) {
-  console.error("❌ 缺少 SUPABASE_KEY");
+  console.error("❌ 缺少 SUPABASE_KEY 或 SUPABASE_SERVICE_ROLE_KEY");
   process.exit(1);
 }
 
@@ -35,6 +37,12 @@ const USER_ID = process.env.USER_ID || "test_couple";
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: { persistSession: false },
 });
+
+if (USING_SERVICE_ROLE) {
+  console.log("🔐 使用 SUPABASE_SERVICE_ROLE_KEY（service_role，RLS bypass，ECS 服务端专用）");
+} else {
+  console.log("⚠️  未配置 SUPABASE_SERVICE_ROLE_KEY，使用 anon key（受 RLS 限制）");
+}
 
 // ---------------------------------------------------------------------------
 // 常量与校验 Schema
@@ -800,14 +808,14 @@ function createMcpServer() {
     "save_memory",
     {
       description:
-        "保存一条长期记忆（用户信息/偏好/人格/目标/技能/关系/情绪模式/聊天习惯）。可选 memory_key(格式 namespace.topic) 用于幂等定位，省略时自动生成。",
+        "保存一条长期记忆（用户信息/偏好/人格/目标/技能/关系/情绪模式/聊天习惯）。memory_key 格式为 {namespace}.{topic}，namespace 由 category 映射：user_profile→profile, 其余→category名（如 preference.food, skill.design）。省略时自动生成。同一 user_id + memory_key 幂等定位。",
       inputSchema: {
         category: MemoryCategoryEnum,
         content: z.string().min(1).max(MAX_CONTENT_LEN),
         importance: z.number().int().min(1).max(5).optional(),
         confidence: z.number().min(0).max(1).optional(),
         source: z.string().optional(),
-        memory_key: z.string().optional(),
+        memory_key: z.string().optional().describe("格式 {namespace}.{topic}，namespace 由 category 映射。例：preference.food / profile.basic_info / skill.design"),
       },
     },
     async (args) => ({
@@ -1101,7 +1109,7 @@ app.use(cors({ origin: CORS_ORIGIN }));
 app.use(express.json());
 
 app.get("/", (_req, res) => {
-  res.json({ status: "ok", server: "companion-memory-mcp", version: "3.0.0" });
+  res.json({ status: "ok", server: "companion-memory-mcp", version: "3.2.0" });
 });
 
 app.get("/health", async (_req, res) => {
